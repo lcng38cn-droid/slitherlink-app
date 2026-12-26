@@ -604,7 +604,7 @@
         <ul>
           <li><strong>数字のルール</strong>：マスの中の数字（0〜3）は、そのマスの<strong>4辺のうちループの線が通る本数</strong>を表します。「0」の周りには線を通せません。</li>
           <li><strong>ループのルール</strong>：線は途中で枝分かれせず（各頂点につながる線は0本または2本）、全体で<strong>1つの輪</strong>になる必要があります。</li>
-          <li><strong>バランス配置と一意解</strong>：数字が偏りすぎないよう分散させつつ、別解ができにくいよう調整しています。</li>
+          <li><strong>バランス配置と一意解</strong>：数字が偏りすぎず、かといって敷き詰めすぎないよう全体に分散させています。</li>
           <li><strong>自動アシスト</strong>：ONにすると、0の周囲や条件を満たした数字の残り辺、行き止まり・枝分かれになる辺が自動で薄く表示されます。</li>
           <li><strong>破綻チェック（50🪙）</strong>：現在の盤面から解ける状態か、小ループや矛盾がないかを診断します。</li>
         </ul>
@@ -902,7 +902,7 @@
       }
 
       // =========================================================
-      // 単一閉ループ＆「0少量残存＋盤面全体にバランス分散」生成エンジン
+      // 単一閉ループ＆「全体に満遍なく・敷き詰め回避・0少量残存」生成
       // =========================================================
       function randInt(n) {
         return Math.floor(Math.random() * n);
@@ -916,56 +916,43 @@
         return arr;
       }
 
-      // 盤面全体を4象限（左上・右上・左下・右下）＋中央寄りに分けてバランスよく並べる
-      function orderBalancedCells(N, cells) {
-        const mid = (N - 1) / 2;
-        const buckets = [[], [], [], []]; // 0: TL, 1: TR, 2: BL, 3: BR
+      // 盤面を G×G のブロックに分割し、各ブロックからラウンドロビンで均等にピックアップ
+      function buildEvenlySpreadQueue(N, cells) {
+        const gridDiv = N <= 5 ? 2 : N <= 9 ? 3 : 4;
+        const blockMap = new Map();
 
         for (const cell of cells) {
-          const idx = (cell.r <= mid ? 0 : 2) + (cell.c <= mid ? 0 : 1);
-          buckets[idx].push(cell);
+          const br = Math.min(gridDiv - 1, Math.floor((cell.r * gridDiv) / N));
+          const bc = Math.min(gridDiv - 1, Math.floor((cell.c * gridDiv) / N));
+          const key = `${br},${bc}`;
+          if (!blockMap.has(key)) blockMap.set(key, []);
+          blockMap.get(key).push(cell);
         }
-        for (const b of buckets) shuffle(b);
 
-        const ordered = [];
-        let added = true;
-        while (added) {
-          added = false;
-          for (let q = 0; q < 4; q++) {
-            if (buckets[q].length > 0) {
-              ordered.push(buckets[q].pop());
-              added = true;
+        const blocks = Array.from(blockMap.values());
+        for (const b of blocks) {
+          // 市松パリティを交互に混ぜつつシャッフルして「隣り合いすぎ」と「偏り」を同時に抑える
+          shuffle(b);
+          b.sort((a, c) => {
+            const pa = (a.r + a.c) & 1;
+            const pc = (c.r + c.c) & 1;
+            return pa - pc;
+          });
+        }
+        shuffle(blocks);
+
+        const queue = [];
+        let remaining = true;
+        while (remaining) {
+          remaining = false;
+          for (const b of blocks) {
+            if (b.length > 0) {
+              queue.push(b.pop());
+              remaining = true;
             }
           }
         }
-        return ordered;
-      }
-
-      // すでに残すことにした数字マスから最も離れたマスを優先して選ぶ（空間分散）
-      function pickFarthestCell(candidates, selectedCoords) {
-        if (selectedCoords.length === 0) {
-          return candidates[randInt(candidates.length)];
-        }
-        let bestIdx = 0;
-        let bestScore = -1;
-
-        for (let i = 0; i < candidates.length; i++) {
-          const cand = candidates[i];
-          let minDist = Infinity;
-          let sumDist = 0;
-          for (const s of selectedCoords) {
-            const d = Math.abs(cand.r - s.r) + Math.abs(cand.c - s.c);
-            if (d < minDist) minDist = d;
-            sumDist += d;
-          }
-          // 最小距離が大きいものを最優先し、同点なら平均距離とランダム微小値で散らす
-          const score = minDist * 100 + (sumDist / selectedCoords.length) * 4 + Math.random() * 2;
-          if (score > bestScore) {
-            bestScore = score;
-            bestIdx = i;
-          }
-        }
-        return candidates[bestIdx];
+        return queue;
       }
 
       function generateSingleLoop(N) {
@@ -1271,7 +1258,6 @@
         return { count: solutions, timedOut };
       }
 
-      // 「0を1〜2個だけ残す」＋「非ゼロ数字を盤面全体にバランスよく分散配置する」
       function generateBalancedClues(N, fullClues, difficulty) {
         const clues = Array.from({ length: N }, () => Array(N).fill(null));
         const emptyH = Array.from({ length: N + 1 }, () => Array(N).fill(0));
@@ -1292,56 +1278,41 @@
           }
         }
 
-        // 1. 「0」は存在すれば少しだけ残す（4〜7は最大1個、8以上は最大2個）
+        // 1. 「0」は存在すれば最大1〜2個だけ残す
         const maxKeepZero = zeroCells.length === 0 ? 0 : (N >= 8 ? Math.min(2, zeroCells.length) : 1);
-        const balancedZeros = orderBalancedCells(N, zeroCells);
-        const keptZeros = [];
+        const spreadZeros = buildEvenlySpreadQueue(N, zeroCells);
         for (let i = 0; i < maxKeepZero; i++) {
-          const z = balancedZeros[i];
+          const z = spreadZeros[i];
           clues[z.r][z.c] = 0;
-          keptZeros.push(z);
         }
 
-        // 2. 非ゼロ数字を象限＆距離ベースでバランスよく選んで初期配置する
-        const ratioMap = { easy: 0.74, normal: 0.58, hard: 0.44 };
-        const desiredCount = Math.max(
-          Math.min(nonZeroCells.length, 4),
-          Math.round(nonZeroCells.length * (ratioMap[difficulty] ?? 0.58))
-        );
+        // 2. 敷き詰めすぎない目標数（易しい ~55%, 普通 ~42%, 難しい ~30%）まで均等分散キューから配置
+        const totalCells = N * N;
+        const ratioMap = { easy: 0.55, normal: 0.42, hard: 0.30 };
+        const maxCap = Math.max(3, Math.min(nonZeroCells.length, Math.round(totalCells * (ratioMap[difficulty] ?? 0.42))));
+        const spreadQueue = buildEvenlySpreadQueue(N, nonZeroCells);
 
-        const quadOrdered = orderBalancedCells(N, nonZeroCells);
-        const selected = [];
-        const remaining = [];
+        let placed = 0;
+        const extraPool = [];
 
-        // まず各象限から均等に1〜2個ずつピック
-        for (const item of quadOrdered) {
-          if (selected.length < Math.min(desiredCount, Math.max(4, Math.floor(desiredCount * 0.6)))) {
-            clues[item.r][item.c] = item.val;
-            selected.push(item);
+        for (const cell of spreadQueue) {
+          if (placed < maxCap) {
+            clues[cell.r][cell.c] = cell.val;
+            placed++;
           } else {
-            remaining.push(item);
+            extraPool.push(cell);
           }
         }
 
-        // 残りは既存ヒントから最も遠いマスを優先して追加（偏り・大きな空白を防止）
-        const pool = remaining.slice();
-        while (selected.length < desiredCount && pool.length > 0) {
-          const picked = pickFarthestCell(pool, [...selected, ...keptZeros]);
-          const idx = pool.indexOf(picked);
-          if (idx >= 0) pool.splice(idx, 1);
-          clues[picked.r][picked.c] = picked.val;
-          selected.push(picked);
-        }
-
-        // 3. 複数解になる場合のみ、まだ見えていない非ゼロ数字を遠い順に足して一意性を高める
-        while (pool.length > 0 && performance.now() - tStart < budgetMs) {
+        // 3. 複数解になる場合も「敷き詰めすぎ上限（最大+25%）」の範囲内で均等キューから追加
+        const hardCap = Math.min(nonZeroCells.length, Math.max(maxCap, Math.round(totalCells * Math.min(0.68, (ratioMap[difficulty] ?? 0.42) + 0.18))));
+        for (const cell of extraPool) {
+          if (placed >= hardCap) break;
+          if (performance.now() - tStart > budgetMs) break;
           const res = countSolutions(N, clues, emptyH, emptyV, 2, maxNodes, 35);
           if (!res.timedOut && res.count === 1) break;
-          const nextCell = pickFarthestCell(pool, [...selected, ...keptZeros]);
-          const idx = pool.indexOf(nextCell);
-          if (idx >= 0) pool.splice(idx, 1);
-          clues[nextCell.r][nextCell.c] = nextCell.val;
-          selected.push(nextCell);
+          clues[cell.r][cell.c] = cell.val;
+          placed++;
         }
 
         return clues;
