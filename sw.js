@@ -1,4 +1,4 @@
-const CACHE_NAME = "slitherlink-v7";
+const CACHE_NAME = "slitherlink-v1";
 const APP_FILES = ["./", "./index.html", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
