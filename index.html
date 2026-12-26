@@ -604,7 +604,7 @@
         <ul>
           <li><strong>数字のルール</strong>：マスの中の数字（0〜3）は、そのマスの<strong>4辺のうちループの線が通る本数</strong>を表します。「0」の周りには線を通せません。</li>
           <li><strong>ループのルール</strong>：線は途中で枝分かれせず（各頂点につながる線は0本または2本）、全体で<strong>1つの輪</strong>になる必要があります。</li>
-          <li><strong>一意解の保証</strong>：すべての問題で別解（複数ルート）ができないようヒント数字を調整して生成しています。</li>
+          <li><strong>バランス配置と一意解</strong>：数字が偏りすぎないよう分散させつつ、別解ができにくいよう調整しています。</li>
           <li><strong>自動アシスト</strong>：ONにすると、0の周囲や条件を満たした数字の残り辺、行き止まり・枝分かれになる辺が自動で薄く表示されます。</li>
           <li><strong>破綻チェック（50🪙）</strong>：現在の盤面から解ける状態か、小ループや矛盾がないかを診断します。</li>
         </ul>
@@ -902,7 +902,7 @@
       }
 
       // =========================================================
-      // 単一閉ループ＆「0を減らしつつ非ゼロ数字で一意解を作る」生成エンジン
+      // 単一閉ループ＆「0少量残存＋盤面全体にバランス分散」生成エンジン
       // =========================================================
       function randInt(n) {
         return Math.floor(Math.random() * n);
@@ -914,6 +914,58 @@
           [arr[i], arr[j]] = [arr[j], arr[i]];
         }
         return arr;
+      }
+
+      // 盤面全体を4象限（左上・右上・左下・右下）＋中央寄りに分けてバランスよく並べる
+      function orderBalancedCells(N, cells) {
+        const mid = (N - 1) / 2;
+        const buckets = [[], [], [], []]; // 0: TL, 1: TR, 2: BL, 3: BR
+
+        for (const cell of cells) {
+          const idx = (cell.r <= mid ? 0 : 2) + (cell.c <= mid ? 0 : 1);
+          buckets[idx].push(cell);
+        }
+        for (const b of buckets) shuffle(b);
+
+        const ordered = [];
+        let added = true;
+        while (added) {
+          added = false;
+          for (let q = 0; q < 4; q++) {
+            if (buckets[q].length > 0) {
+              ordered.push(buckets[q].pop());
+              added = true;
+            }
+          }
+        }
+        return ordered;
+      }
+
+      // すでに残すことにした数字マスから最も離れたマスを優先して選ぶ（空間分散）
+      function pickFarthestCell(candidates, selectedCoords) {
+        if (selectedCoords.length === 0) {
+          return candidates[randInt(candidates.length)];
+        }
+        let bestIdx = 0;
+        let bestScore = -1;
+
+        for (let i = 0; i < candidates.length; i++) {
+          const cand = candidates[i];
+          let minDist = Infinity;
+          let sumDist = 0;
+          for (const s of selectedCoords) {
+            const d = Math.abs(cand.r - s.r) + Math.abs(cand.c - s.c);
+            if (d < minDist) minDist = d;
+            sumDist += d;
+          }
+          // 最小距離が大きいものを最優先し、同点なら平均距離とランダム微小値で散らす
+          const score = minDist * 100 + (sumDist / selectedCoords.length) * 4 + Math.random() * 2;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        return candidates[bestIdx];
       }
 
       function generateSingleLoop(N) {
@@ -1219,9 +1271,9 @@
         return { count: solutions, timedOut };
       }
 
-      // 「0」で埋め尽くされないように、0は削りきり、非ゼロ数字（1〜3）のみで一意解に近づける
-      function generateUniqueCluesWithoutZeroFlood(N, fullClues, difficulty) {
-        const clues = cloneGrid(fullClues);
+      // 「0を1〜2個だけ残す」＋「非ゼロ数字を盤面全体にバランスよく分散配置する」
+      function generateBalancedClues(N, fullClues, difficulty) {
+        const clues = Array.from({ length: N }, () => Array(N).fill(null));
         const emptyH = Array.from({ length: N + 1 }, () => Array(N).fill(0));
         const emptyV = Array.from({ length: N }, () => Array(N + 1).fill(0));
 
@@ -1240,42 +1292,56 @@
           }
         }
 
-        // 1. 「0」はすべて null（非表示）にして、0だらけになるのを防ぐ
-        for (const z of zeroCells) {
-          clues[z.r][z.c] = null;
+        // 1. 「0」は存在すれば少しだけ残す（4〜7は最大1個、8以上は最大2個）
+        const maxKeepZero = zeroCells.length === 0 ? 0 : (N >= 8 ? Math.min(2, zeroCells.length) : 1);
+        const balancedZeros = orderBalancedCells(N, zeroCells);
+        const keptZeros = [];
+        for (let i = 0; i < maxKeepZero; i++) {
+          const z = balancedZeros[i];
+          clues[z.r][z.c] = 0;
+          keptZeros.push(z);
         }
 
-        shuffle(nonZeroCells);
+        // 2. 非ゼロ数字を象限＆距離ベースでバランスよく選んで初期配置する
+        const ratioMap = { easy: 0.74, normal: 0.58, hard: 0.44 };
+        const desiredCount = Math.max(
+          Math.min(nonZeroCells.length, 4),
+          Math.round(nonZeroCells.length * (ratioMap[difficulty] ?? 0.58))
+        );
 
-        // 2. 難易度ごとの目標残存率まで、一意解が保たれる範囲で非ゼロ数字を削減
-        const targetRatio = { easy: 0.72, normal: 0.56, hard: 0.42 }[difficulty] ?? 0.56;
-        const minKeep = Math.max(4, Math.round(nonZeroCells.length * targetRatio));
-        let curKeep = nonZeroCells.length;
+        const quadOrdered = orderBalancedCells(N, nonZeroCells);
+        const selected = [];
+        const remaining = [];
 
-        for (const cell of nonZeroCells) {
-          if (curKeep <= minKeep) break;
-          if (performance.now() - tStart > budgetMs) break;
-
-          const prev = clues[cell.r][cell.c];
-          clues[cell.r][cell.c] = null;
-          const res = countSolutions(N, clues, emptyH, emptyV, 2, maxNodes, 40);
-          if (!res.timedOut && res.count === 1) {
-            curKeep--;
+        // まず各象限から均等に1〜2個ずつピック
+        for (const item of quadOrdered) {
+          if (selected.length < Math.min(desiredCount, Math.max(4, Math.floor(desiredCount * 0.6)))) {
+            clues[item.r][item.c] = item.val;
+            selected.push(item);
           } else {
-            clues[cell.r][cell.c] = prev;
+            remaining.push(item);
           }
         }
 
-        // 3. 複数解になる場合も「0は絶対に復元せず」非ゼロ数字のみを足して一意性を高める
-        const hiddenNonZeros = shuffle(
-          nonZeroCells.filter(cell => clues[cell.r][cell.c] === null)
-        );
+        // 残りは既存ヒントから最も遠いマスを優先して追加（偏り・大きな空白を防止）
+        const pool = remaining.slice();
+        while (selected.length < desiredCount && pool.length > 0) {
+          const picked = pickFarthestCell(pool, [...selected, ...keptZeros]);
+          const idx = pool.indexOf(picked);
+          if (idx >= 0) pool.splice(idx, 1);
+          clues[picked.r][picked.c] = picked.val;
+          selected.push(picked);
+        }
 
-        for (const cell of hiddenNonZeros) {
-          if (performance.now() - tStart > budgetMs + 90) break;
+        // 3. 複数解になる場合のみ、まだ見えていない非ゼロ数字を遠い順に足して一意性を高める
+        while (pool.length > 0 && performance.now() - tStart < budgetMs) {
           const res = countSolutions(N, clues, emptyH, emptyV, 2, maxNodes, 35);
           if (!res.timedOut && res.count === 1) break;
-          clues[cell.r][cell.c] = cell.val;
+          const nextCell = pickFarthestCell(pool, [...selected, ...keptZeros]);
+          const idx = pool.indexOf(nextCell);
+          if (idx >= 0) pool.splice(idx, 1);
+          clues[nextCell.r][nextCell.c] = nextCell.val;
+          selected.push(nextCell);
         }
 
         return clues;
@@ -1284,9 +1350,9 @@
       function newPuzzle() {
         if (state.isGenerating) return;
         state.isGenerating = true;
-        elGeneratingText.textContent = '一意解を検証しながら盤面を生成中...';
+        elGeneratingText.textContent = 'バランスと一意解を調整しながら盤面を生成中...';
         elGeneratingOverlay.classList.add('visible');
-        setStatus('一意解の盤面を生成しています...', '');
+        setStatus('盤面を生成しています...', '');
 
         const N = parseInt(elSizeSelect.value, 10) || 5;
         const diff = elDiffSelect.value || 'normal';
@@ -1297,7 +1363,7 @@
           try {
             const loop = generateSingleLoop(N);
             const fullClues = computeCluesFromLoop(N, loop.h, loop.v);
-            const clues = generateUniqueCluesWithoutZeroFlood(N, fullClues, diff);
+            const clues = generateBalancedClues(N, fullClues, diff);
 
             state.solutionH = loop.h;
             state.solutionV = loop.v;
@@ -1315,7 +1381,7 @@
             resetView();
             renderBoard();
             startTimer();
-            setStatus(`新しい ${N}×${N}（${diffLabel(diff)}）の一意解問題を作成しました。`, 'ok');
+            setStatus(`新しい ${N}×${N}（${diffLabel(diff)}）問題を作成しました。`, 'ok');
           } catch (err) {
             console.error(err);
             setStatus('盤面生成中にエラーが発生しました。再試行してください。', 'error');
@@ -2067,10 +2133,9 @@
       }
 
       // =========================================================
-      // イベント登録（ダブルタップ抑止・ピンチズーム・タップ）
+      // イベント登録
       // =========================================================
       function bindEvents() {
-        // ダブルタップによる拡大・スクロールを防止
         window.addEventListener('dblclick', (e) => {
           e.preventDefault();
         }, { passive: false });
