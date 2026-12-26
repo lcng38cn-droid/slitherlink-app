@@ -37,6 +37,7 @@
     * {
       box-sizing: border-box;
       -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
     }
 
     html, body {
@@ -46,6 +47,7 @@
       color: var(--ink-main);
       font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
       min-height: 100dvh;
+      touch-action: manipulation;
     }
 
     .app {
@@ -115,6 +117,7 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      touch-action: manipulation;
     }
 
     button:hover:not(:disabled) {
@@ -247,7 +250,6 @@
       border-radius: 14px;
       box-shadow: var(--shadow);
       overflow: hidden;
-      touch-action: none;
       user-select: none;
       -webkit-user-select: none;
       display: flex;
@@ -263,6 +265,7 @@
       gap: 8px;
       padding: 10px 10px 4px;
       pointer-events: none;
+      touch-action: pan-y;
     }
 
     .board-top-bar > * {
@@ -303,6 +306,7 @@
       min-height: 320px;
       max-height: 760px;
       cursor: pointer;
+      touch-action: none;
     }
 
     .board-bottom-bar {
@@ -314,6 +318,7 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
+      touch-action: pan-y;
     }
 
     .board-bottom-row {
@@ -547,7 +552,6 @@
     </section>
 
     <div class="board-stage" id="boardStage">
-      <!-- 盤面枠内 上側：自動アシスト（左）＆ ズーム（右） -->
       <div class="board-top-bar">
         <button id="btnAssist" type="button" class="active-toggle">💡 自動アシスト: ON</button>
 
@@ -561,7 +565,6 @@
 
       <canvas id="boardCanvas"></canvas>
 
-      <!-- 盤面枠内 下側：指定の順序でボタン配置 -->
       <div class="board-bottom-bar">
         <div class="board-bottom-row">
           <button id="btnUndo" type="button" disabled>↩ 戻る</button>
@@ -585,7 +588,7 @@
     </div>
 
     <div class="bottom-hint">
-      クリック/タップ：線 → × → 空白（PC右クリックで直接×） ／ 2本指ピンチ・ドラッグで拡大・移動（盤面外周から1マス制限）
+      クリック/タップ：線 → × → 空白（PC右クリックで直接×） ／ 盤面上の2本指ピンチ・ドラッグで拡大・移動（盤面外周から1マス制限）
     </div>
   </div>
 
@@ -710,6 +713,7 @@
         movedDuringPointer: false,
         pinchStartDist: 0,
         pinchStartScale: 1,
+        lastTapTime: 0,
         deferredPrompt: null,
         highlightedCells: new Set(),
         highlightedVertices: new Set(),
@@ -898,7 +902,7 @@
       }
 
       // =========================================================
-      // 単一閉ループ＆一意解（ユニーク解）保証ヒント生成エンジン
+      // 単一閉ループ＆「0を減らしつつ非ゼロ数字で一意解を作る」生成エンジン
       // =========================================================
       function randInt(n) {
         return Math.floor(Math.random() * n);
@@ -1079,14 +1083,11 @@
         return Math.round(visitedLines) === total;
       }
 
-      // 解の個数を数える（limit = 2 なら 2つ以上見つかった時点で即終了）
-      // 戻り値: { count: 0|1|2, timedOut: boolean }
       function countSolutions(N, clues, hInit, vInit, limit = 2, maxNodes = 8000, deadlineMs = 120) {
         const t0 = performance.now();
         const workH = cloneGrid(hInit);
         const workV = cloneGrid(vInit);
 
-        // 未確定の辺リストを作成（数字に隣接する辺を優先して探索すると速い）
         const edges = [];
         const clueAdjCount = Array.from({ length: N + 1 }, () => Array(N).fill(0));
         const vClueAdj = Array.from({ length: N }, () => Array(N + 1).fill(0));
@@ -1119,7 +1120,6 @@
         let timedOut = false;
 
         function isStateValidSoFar() {
-          // 数字の過不足チェック
           for (let r = 0; r < N; r++) {
             for (let c = 0; c < N; c++) {
               const clue = clues[r][c];
@@ -1134,7 +1134,6 @@
             }
           }
 
-          // 頂点の次数・行き止まりチェック
           for (let r = 0; r <= N; r++) {
             for (let c = 0; c <= N; c++) {
               let l = 0, b = 0;
@@ -1148,7 +1147,6 @@
             }
           }
 
-          // 確定した閉小ループがないかチェック
           let totalLines = 0;
           for (let r = 0; r <= N; r++) for (let c = 0; c < N; c++) if (workH[r][c] === 1) totalLines++;
           for (let r = 0; r < N; r++) for (let c = 0; c <= N; c++) if (workV[r][c] === 1) totalLines++;
@@ -1204,7 +1202,6 @@
           }
 
           const e = edges[idx];
-          // 1 = 線あり、2 = ×（線なし）
           for (const val of [1, 2]) {
             if (e.type === 'h') workH[e.r][e.c] = val;
             else workV[e.r][e.c] = val;
@@ -1222,53 +1219,40 @@
         return { count: solutions, timedOut };
       }
 
-      // 全サイズ・全難易度で一意解（解が1つだけ）になるようにヒントを配置する
-      function generateUniqueClues(N, fullClues, difficulty) {
+      // 「0」で埋め尽くされないように、0は削りきり、非ゼロ数字（1〜3）のみで一意解に近づける
+      function generateUniqueCluesWithoutZeroFlood(N, fullClues, difficulty) {
         const clues = cloneGrid(fullClues);
         const emptyH = Array.from({ length: N + 1 }, () => Array(N).fill(0));
         const emptyV = Array.from({ length: N }, () => Array(N + 1).fill(0));
 
-        // 盤面サイズに応じたソルバーの探索上限（中〜大サイズでも応答性を保ちつつ一意性を検証）
         const maxNodes = N <= 5 ? 16000 : N <= 7 ? 10000 : N <= 10 ? 5000 : 2500;
-        const budgetMs = N <= 6 ? 260 : N <= 8 ? 220 : 160;
+        const budgetMs = N <= 6 ? 240 : N <= 8 ? 200 : 150;
         const tStart = performance.now();
 
-        // 0は最優先で削除候補、それ以外は難易度に応じて削りやすさを変える
-        const zeros = shuffle([]);
-        const nonZeros = shuffle([]);
+        const zeroCells = [];
+        const nonZeroCells = [];
+
         for (let r = 0; r < N; r++) {
           for (let c = 0; c < N; c++) {
-            const item = { r, c, val: clues[r][c] };
-            if (item.val === 0) zeros.push(item);
-            else nonZeros.push(item);
-          }
-        }
-        shuffle(zeros);
-        shuffle(nonZeros);
-
-        // 1. まず「0」を削って簡単になりすぎるのを防ぐ（一意性が保たれる範囲で削除）
-        const maxKeepZero = difficulty === 'easy' ? Math.max(0, Math.floor(zeros.length * 0.2)) : 0;
-        let keptZeros = zeros.length;
-        for (const cell of zeros) {
-          if (keptZeros <= maxKeepZero) break;
-          if (performance.now() - tStart > budgetMs * 0.45) break;
-
-          const prev = clues[cell.r][cell.c];
-          clues[cell.r][cell.c] = null;
-          const res = countSolutions(N, clues, emptyH, emptyV, 2, maxNodes, 45);
-          if (!res.timedOut && res.count === 1) {
-            keptZeros--;
-          } else {
-            clues[cell.r][cell.c] = prev;
+            const val = fullClues[r][c];
+            if (val === 0) zeroCells.push({ r, c, val });
+            else nonZeroCells.push({ r, c, val });
           }
         }
 
-        // 2. 難易度ごとの目標残存率まで、一意解（count === 1）が崩れない範囲でヒントを削減
+        // 1. 「0」はすべて null（非表示）にして、0だらけになるのを防ぐ
+        for (const z of zeroCells) {
+          clues[z.r][z.c] = null;
+        }
+
+        shuffle(nonZeroCells);
+
+        // 2. 難易度ごとの目標残存率まで、一意解が保たれる範囲で非ゼロ数字を削減
         const targetRatio = { easy: 0.72, normal: 0.56, hard: 0.42 }[difficulty] ?? 0.56;
-        const minKeep = Math.max(4, Math.round(nonZeros.length * targetRatio));
-        let curKeep = nonZeros.length;
+        const minKeep = Math.max(4, Math.round(nonZeroCells.length * targetRatio));
+        let curKeep = nonZeroCells.length;
 
-        for (const cell of nonZeros) {
+        for (const cell of nonZeroCells) {
           if (curKeep <= minKeep) break;
           if (performance.now() - tStart > budgetMs) break;
 
@@ -1278,25 +1262,20 @@
           if (!res.timedOut && res.count === 1) {
             curKeep--;
           } else {
-            // 別解が生じる、または判定不能になる場合は必ず元に戻して一意性を守る
             clues[cell.r][cell.c] = prev;
           }
         }
 
-        // 3. 万が一複数解（count >= 2）が残っている場合は、一意になるまで元の数字を足す
-        const hiddenCells = [];
-        for (let r = 0; r < N; r++) {
-          for (let c = 0; c < N; c++) {
-            if (clues[r][c] === null) hiddenCells.push({ r, c });
-          }
-        }
-        shuffle(hiddenCells);
+        // 3. 複数解になる場合も「0は絶対に復元せず」非ゼロ数字のみを足して一意性を高める
+        const hiddenNonZeros = shuffle(
+          nonZeroCells.filter(cell => clues[cell.r][cell.c] === null)
+        );
 
-        for (const cell of hiddenCells) {
+        for (const cell of hiddenNonZeros) {
           if (performance.now() - tStart > budgetMs + 90) break;
           const res = countSolutions(N, clues, emptyH, emptyV, 2, maxNodes, 35);
           if (!res.timedOut && res.count === 1) break;
-          clues[cell.r][cell.c] = fullClues[cell.r][cell.c];
+          clues[cell.r][cell.c] = cell.val;
         }
 
         return clues;
@@ -1318,7 +1297,7 @@
           try {
             const loop = generateSingleLoop(N);
             const fullClues = computeCluesFromLoop(N, loop.h, loop.v);
-            const clues = generateUniqueClues(N, fullClues, diff);
+            const clues = generateUniqueCluesWithoutZeroFlood(N, fullClues, diff);
 
             state.solutionH = loop.h;
             state.solutionV = loop.v;
@@ -2088,9 +2067,22 @@
       }
 
       // =========================================================
-      // イベント登録
+      // イベント登録（ダブルタップ抑止・ピンチズーム・タップ）
       // =========================================================
       function bindEvents() {
+        // ダブルタップによる拡大・スクロールを防止
+        window.addEventListener('dblclick', (e) => {
+          e.preventDefault();
+        }, { passive: false });
+
+        document.addEventListener('touchend', (e) => {
+          const now = Date.now();
+          if (e.touches.length === 0 && now - state.lastTapTime < 300) {
+            if (e.cancelable) e.preventDefault();
+          }
+          state.lastTapTime = now;
+        }, { passive: false });
+
         document.querySelectorAll('[data-close-modal]').forEach(btn => {
           btn.addEventListener('click', () => {
             closeModal(btn.getAttribute('data-close-modal'));
